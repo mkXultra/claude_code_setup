@@ -75,6 +75,7 @@ artifacts_dir: .codex-artifacts/orchestrate-build-review
 
 - Track each reviewer by slot id, not by model name. Preserve `model_used` and whether fallback or artifact repair was used for every reviewer slot.
 - Preserve the latest known `session_id` for every agent and use that latest `session_id` for contradiction-resolution reruns, later rounds, and final output.
+- Procedure: immediately after every `mcp__acm__wait` (or `get_result`) returns, read the `session_id` of each finished PID from that result and write it to the state file `<artifacts_dir>/controller-state.json` under the agent's slot (`builder`, `pre_reviewer`, `reviewers.<slot>`) together with the round, PID and status, before launching anything else. Every later launch takes its `session_id` from that file, never from memory or from an earlier round's record. A resumed run returns the same `session_id` it was given; a fresh run returns a new one, which replaces the old entry. The final YAML lists, per agent, the session used in each round (`sessions_by_round`).
 - For artifact repair and contradiction resolution, resume each reviewer slot's latest successful `model_used` and `session_id`.
 
 ## Artifact Contract
@@ -191,11 +192,16 @@ Apply these result and recovery rules in both modes:
 ## Builder Failure Policy
 
 - On any builder launch failure, terminal failure, stall, wait-recovery failure, required builder artifact operation failure, or missing/malformed handoff, stop immediately and return YAML with top-level `status: failed` and a concrete `reason`.
+- Exception, refusal before work: a builder result that shows no work was done (no handoff written, zero or absent token usage, non-zero exit) together with a refusal message in its output or stderr (for example a Pi guard refusing the request before execution, or a prompt-too-long error) is a refusal, not a builder failure. Handle it before applying the rule above:
+  - Design-guard refusal (the message names a design guard, `missing_design`, `classification_unknown` or `evidence_unknown`): the request lacks design information the builder model requires. Supply it as the operator from what you already know (the task, the owner's decisions, earlier handoffs, the code you have read): write the design information into the relaunch prompt itself, or, when it is too large for the prompt, into `<artifacts_dir>/design.md` and tell the builder to read that file in full first, naming its path. Do not have another model write the design; it lacks the context and only adds cost. If you do not know the design information, or settling it needs a decision that changes the task's owner decisions, escalate: return `status: ask` with the refusal text and the design information needed (through the operator's chat channel when a controller is running), and launch nothing until the answer arrives; then put the answer into the prompt or file as above and relaunch.
+  - Any other refusal before work: relaunch once with the same prompt.
+  - A relaunch resumes the latest builder session first; if that is refused again before work, launch one fresh session with the same prompt plus an orientation to read the previous rounds' handoffs. At most one relaunch cycle per round; a further refusal or any failure after work started follows the rule above. Record every refusal and relaunch in the final YAML (`builder.refusals`).
 
 ## Reviewer Failure Policy
 
 - Resolve reviewer launch, artifact, and wait failures independently. A launch failure for one slot must not prevent attempts to launch the other slots.
 - Treat a launch failure, terminal status `failed`, stall, unrecoverable diagnostic/wait-recovery failure, or exhausted artifact repair without valid YAML as a model-run failure. Apply the Review Artifact Validation and Repair Policy to successfully completed reviewer runs before treating invalid artifacts as failures.
+- Exception, process death without an artifact: a reviewer whose process ended by signal or without an exit code (for example exit code `null`, 143 or 137) before writing its assigned review file was killed from outside, not refused by its model. Relaunch that slot once with the same model, the same prompt and the same assigned output file, in a new session (or the slot's latest session when resuming is cheaper), provided the working tree it reviews is unchanged. Only if the relaunch also ends without a valid artifact apply the model-run failure rules below. Record the relaunch in the final YAML (`reviewers.<slot>.relaunched: true`).
 - On a `glm5.3` primary model-run failure, emit a brief progress note to the user that the primary `glm5.3` reviewer failed and the workflow is continuing with `oc-ollama-cloud/glm-5.2`; then launch `oc-ollama-cloud/glm-5.2` for only that slot using the same assigned output file.
 - Once fallback is used, use `oc-ollama-cloud/glm-5.2` for later reruns of that slot, including contradiction resolution. The fallback gets its own single resumed artifact-repair attempt under the Review Artifact Validation and Repair Policy if its output is invalid.
 - On any model-run failure of `codex`, `claude`, or the `oc-ollama-cloud/glm-5.2` fallback, immediately mark the slot failed and inactive for the rest of the workflow and emit a brief degradation progress note. Never relaunch a degraded slot.
@@ -229,13 +235,14 @@ Pre-review is a cheap gate that catches objectively verifiable failures before t
      - the previous round's findings path, `<artifacts_dir>/round-(N-1)/merged-findings.yaml`,
      - a direct instruction to implement all accepted fixes.
    - Start one builder agent with the resolved builder model. Instruct it to write `<artifacts_dir>/round-N/builder/handoff.md`.
+   - Process and check discipline (include verbatim in every builder and pre-reviewer prompt, including bounces and later rounds): "Never use `pkill`, `killall` or any kill-by-name or kill-by-pattern command; other agents on this machine have the same words in their command lines. Stop only processes you started yourself, by the PID you recorded. Run every check command directly and report its real exit code; do not pipe a check through `tail`, `grep` or `head`, which hides the exit code."
    - Wait until the builder finishes.
    - Record the latest builder `session_id` and agent status from the result.
    - Read `<artifacts_dir>/round-N/builder/handoff.md`.
 
 3. Pre-review round N
    - Skip this step when pre-review is disabled.
-   - Start the pre-reviewer for attempt `K`, starting at 1, passing its provided or latest `session_id` when present. Give it `builder.task_prompt`, `verification_prompt`, the handoff path, and its assigned output file `<artifacts_dir>/round-N/pre-review/attempt-K.yaml`.
+   - Start the pre-reviewer for attempt `K`, starting at 1, passing its provided or latest `session_id` when present. Give it `builder.task_prompt`, `verification_prompt`, the handoff path, and its assigned output file `<artifacts_dir>/round-N/pre-review/attempt-K.yaml`. Include the process and check discipline text from step 2 verbatim.
    - Wait for the pre-reviewer, then validate its file.
    - If the file has no `needs_fix` findings, or 2 bounces have been used this round, continue to step 4.
    - Otherwise bounce to the builder: resume the latest builder session with the pre-review file path and direct instructions to fix every `needs_fix` finding in it and rewrite `<artifacts_dir>/round-N/builder/handoff.md`. Wait for the builder, record its latest `session_id` and status, reread the handoff, and run attempt `K+1`.
@@ -316,6 +323,7 @@ loop_rounds: 2
 active_reviewers_count: 3
 degraded_reviewer_ids: []
 pre_review_bounces: 0
+# builder.refusals, reviewers.<slot>.relaunched and sessions_by_round are present when the corresponding exception was used.
 
 pre_reviewer:
   model_used: reviewer-low

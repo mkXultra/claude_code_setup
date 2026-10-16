@@ -12,6 +12,7 @@ Run this skill as an operator. Accept the YAML input below and apply the Executi
 - Use only `mcp__acm__run` for agent launches, `mcp__acm__wait` for normal waiting, `mcp__acm__get_result` plus `mcp__acm__peek` for timeout diagnosis, and `mcp__acm__kill_process` only for a confirmed stalled process.
 - Use the current working directory as `workFolder` for every agent launch.
 - Use local file reads and writes only for the review artifact flow described here.
+- In every agent prompt, state its assigned role. For planner and reviewer roles, label `builder.task_prompt` as requirements to inspect, not an instruction to implement; these roles inspect source and write their assigned artifacts, with verification checks performed by reviewers.
 
 ## Input
 
@@ -25,9 +26,9 @@ builder:
     Implement the requested task.
 
 pre_reviewer:
-  model: reviewer-low
-  fallback_model: gpt-6.1-sol
+  model: pi-deepseek/deepseek-flash
   session_id: sess_pre_review_optional
+  max_perspectives: 4
 
 reviewers:
   codex:
@@ -63,8 +64,9 @@ artifacts_dir: .codex-artifacts/orchestrate-build-review
 - Treat `glm5.3.primary_model` as fixed to `oc-ollama-cloud/glm-5.3` and `glm5.3.fallback_model` as fixed to `oc-ollama-cloud/glm-5.2`.
 - Treat `claude.model` as optional, defaulting to `claude-ultra` when absent or empty; allow only `claude-ultra` or `fable`. Select `fable` only when the input explicitly sets `claude.model: fable`, never implicitly or as a fallback.
 - Treat `builder.model` as optional. If it is absent or empty, default to `coder-mid`. Use `coder-low`, `coder-high`, or any other model only when the input sets it explicitly; never switch builder models automatically.
-- Treat `pre_reviewer.model` and `pre_reviewer.fallback_model` as optional. If absent or empty, default them to `reviewer-low` and `gpt-6.1-sol`.
-- Resolve the builder, pre-reviewer, and Claude reviewer models once before round 1; reuse them for every builder round, every pre-review attempt, and every Claude review and contradiction-resolution round, respectively. Change the pre-reviewer model only under the Pre-Review Policy.
+- Treat `pre_reviewer.model` as optional, defaulting to `pi-deepseek/deepseek-flash`. Use it for both general and perspective pre-reviewers. Pre-review has no automatic fallback; reject a non-empty legacy `pre_reviewer.fallback_model` as invalid input.
+- Treat `pre_reviewer.max_perspectives` as optional, defaulting to 4; require an integer from 0 to 4. `pre_reviewer.session_id` belongs only to the general pre-reviewer; each perspective has its own session.
+- Resolve the builder, pre-reviewer, and Claude reviewer models once before round 1; reuse them for every builder round, every pre-review attempt, and every Claude review and contradiction-resolution round, respectively.
 - Treat builder, pre-reviewer, and reviewer `session_id` values as optional: pass each provided session into its initial `mcp__acm__run` call; otherwise start a new session.
 - Treat `review_prompt` as the shared review instruction for every reviewer round.
 - Every reviewer must use `verification_prompt` to validate the builder result, including concrete checks or commands when appropriate, subject to the reliance rule in the Pre-Review Policy.
@@ -75,8 +77,9 @@ artifacts_dir: .codex-artifacts/orchestrate-build-review
 
 - Track each reviewer by slot id, not by model name. Preserve `model_used` and whether fallback or artifact repair was used for every reviewer slot.
 - Preserve the latest known `session_id` for every agent and use that latest `session_id` for contradiction-resolution reruns, later rounds, and final output.
-- Procedure: immediately after every `mcp__acm__wait` (or `get_result`) returns, read the `session_id` of each finished PID from that result and write it to the state file `<artifacts_dir>/controller-state.json` under the agent's slot (`builder`, `pre_reviewer`, `reviewers.<slot>`) together with the round, PID and status, before launching anything else. Every later launch takes its `session_id` from that file, never from memory or from an earlier round's record. A resumed run returns the same `session_id` it was given; a fresh run returns a new one, which replaces the old entry. The final YAML lists, per agent, the session used in each round (`sessions_by_round`).
+- Procedure: immediately after every `mcp__acm__wait` (or `get_result`) returns, read the `session_id` of each finished PID from that result and write it to the state file `<artifacts_dir>/controller-state.json` under the agent's slot (`builder`, `perspective_planner`, `pre_reviewer`, `perspective_pre_reviewers.<id>`, `reviewers.<slot>`) together with the round, PID and status, before launching anything else. Every later launch takes its `session_id` from that file, never from memory or from an earlier round's record. A resumed run returns the same `session_id` it was given; a fresh run returns a new one, which replaces the old entry. The final YAML lists, per agent, the session used in each round (`sessions_by_round`).
 - For artifact repair and contradiction resolution, resume each reviewer slot's latest successful `model_used` and `session_id`.
+- Record each launch's round, attempt, slot, model, PID, session, status, repair/retry and reported cost. Keep the one-time planner cost separate from per-round pre-review and full-review costs; use `null` for unavailable costs and never sum cumulative session totals twice.
 
 ## Artifact Contract
 
@@ -86,11 +89,15 @@ For each round `N`, create this structure:
 
 ```text
 <artifacts_dir>/
+  perspectives.yaml
   round-N/
     builder/
       handoff.md
     pre-review/
       attempt-K.yaml
+      attempt-K/
+        general.yaml
+        perspectives/<id>.yaml
     reviews/
       codex.yaml
       glm5.3.yaml
@@ -105,7 +112,7 @@ For each round `N`, create this structure:
 Apply these artifact rules:
 
 - Before each round `N`, create `<artifacts_dir>/round-N/builder`, `<artifacts_dir>/round-N/pre-review`, `<artifacts_dir>/round-N/reviews`, and `<artifacts_dir>/round-N/reviews/reconsider`.
-- `round-N/pre-review/attempt-K.yaml` is written by the pre-reviewer for attempt `K` of that round. Use a new file for every attempt.
+- Each pre-reviewer writes its own file under `round-N/pre-review/attempt-K/`; the operator writes the combined `attempt-K.yaml`. Create the individual output directories before launching and use new files for every attempt.
 - `round-N/builder/handoff.md` is written by the builder. It must summarize what changed, what remains risky, and how reviewers should verify the result.
 - In round 1, instruct the builder to include a concise implementation summary, the files changed or created, suggested verification focus for reviewers, and any known limitations or follow-up risks.
 - `round-N/reviews/<reviewer-id>.yaml` is written by each launched reviewer slot and is the only source of record for that reviewer's findings for that round.
@@ -162,7 +169,7 @@ Resolve the operator's wait mode once before round 1, giving explicit caller ins
 - If the user or calling controller explicitly specifies background waiting or standard waiting for this workflow, use that mode instead of executable-based detection. For example, a controller instruction to run ACM waits in the background with `timeout: 0` and idle selects background waiting, including when the operator runs in Pi.
 - Only when no wait mode is explicitly specified, inspect the command-execution shell and its parent with `ps -o pid,ppid,comm -p $$ -p $PPID`. If an intermediate shell or wrapper is present, follow its parent PID until the nearest `codexg` or `codex` executable is identified. Reuse confirmed process evidence from the current operator session when available.
 - In this automatic detection path, if that executable's basename is `codexg`, select background waiting. If it is `codex`, or the executable cannot be identified, use standard waiting. Do not infer the operator's executable from installed commands, the selected model, or a child agent's process name.
-- Apply the selected mode to every builder, pre-reviewer, and reviewer wait, including fallback, artifact repair, contradiction resolution, and later loop rounds.
+- Apply the selected mode to every builder, perspective planner, pre-reviewer, and reviewer wait, including fallback, artifact repair, contradiction resolution, and later loop rounds.
 
 For background waiting, whether explicitly selected or automatically detected:
 
@@ -209,14 +216,16 @@ Apply these result and recovery rules in both modes:
 
 ## Pre-Review Policy
 
-Pre-review is a cheap gate that catches objectively verifiable failures before the full review. The pre-reviewer is not a reviewer slot: it does not count toward the minimum-two-reviewers rule, and its findings are not merged or used in contradiction resolution.
+Pre-review is a cheap gate that catches objectively verifiable failures before the full review. General and perspective pre-reviewers do not count toward the minimum-two-reviewers rule; their combined findings are separate from full-review merging and contradiction resolution.
 
+- Once, after the first successful builder handoff, launch `gpt-6.1-sol` as `perspective_planner` to produce review perspectives only. Give it the task, handoff, `verification_prompt` and `done_criteria`; it may inspect source to choose scopes, but must not review findings, run checks, integrate reviews or edit implementation. It writes `<artifacts_dir>/perspectives.yaml` containing `perspectives: [{id: room-identity, scope: Identity binding and isolation, verification_focus: Re-entry and cross-room behavior}]`. The operator validates a list of 0 to `max_perspectives` entries with unique lowercase/digit/hyphen IDs and non-empty scope/focus strings. Prefer distinct, task-specific scopes; use fewer when sufficient.
+- Persist the plan and planner launch state; record its PID immediately after launch and resume a pending wait instead of launching again. Reuse that exact plan across builder bounces, later rounds, workflow resumption and round-limit extensions; never automatically regenerate it. Planner failure or a missing/invalid plan after a recorded launch requires `status: ask` with the concrete error before further launches.
+- Each attempt runs one general pre-reviewer plus one per saved perspective in parallel, launched by the operator. The general slot owns the common checks in `verification_prompt`; perspective slots inspect their scope and run only focused checks, without duplicating the common suite. Each attempt reviews the current builder result, including regressions from previous findings; reuse perspectives and sessions, never stale passing reports after code changes.
 - Limit pre-review findings to failures with objective evidence: a failing check requested by `verification_prompt`, such as unit tests, e2e tests, build, or lint, or a `builder.task_prompt` requirement that is not implemented. Require each finding's `reason` to cite the command and its failing output, or the unimplemented requirement. Instruct the pre-reviewer not to report design, style, or quality opinions.
 - Pre-review files use the Reviewer Output Contract, and their `verification_summary` must list every check command run with its pass or fail result. Where the Review Artifact Validation and Repair Policy applies the Reviewer Failure Policy, apply the failure rules below instead.
-- Allow at most 2 builder bounces per round. Bounces do not count toward `max_loop_rounds`.
+- Allow at most 2 builder bounces per round, shared across all pre-review slots. Bounces do not count toward `max_loop_rounds`.
 - Treat a launch failure, terminal status `failed`, stall, wait-recovery failure, or exhausted artifact repair without valid YAML as a pre-review model-run failure.
-- On a primary model-run failure, emit a brief progress note and rerun the same attempt with the fallback model in a new session using the same assigned output file. Use the fallback model for all later attempts and rounds. The fallback gets its own single artifact-repair attempt.
-- On a fallback model-run failure, emit a brief progress note, disable pre-review for the rest of the workflow, and continue to the full review. A pre-review failure never fails the workflow by itself.
+- On a pre-review model-run failure, report the slot, model and error, preserve state, and return `status: ask` for the user's decision. Do not automatically retry, switch models, drop a perspective, disable pre-review or start full review. The single same-session YAML-only repair for a successfully completed process still applies; the full-review process-death relaunch exception does not. Collect already-running siblings before returning, without launching dependent stages.
 - Reliance rule: when a round has a valid pre-review file, give every reviewer the latest one. Instruct the `glm5.3` and `claude` slots to rely on the check results it records instead of re-running those checks, re-running only what they need to confirm a reported failure or one of their own findings, and to spend their verification on logic, design, and requirements. The `codex` slot always performs the full verification requested by `verification_prompt`, including re-running the checks, and uses the pre-review file only as supplementary evidence. When a round has no valid pre-review file or the `codex` slot is inactive, every active reviewer performs the full verification.
 
 ## Workflow
@@ -241,11 +250,12 @@ Pre-review is a cheap gate that catches objectively verifiable failures before t
    - Read `<artifacts_dir>/round-N/builder/handoff.md`.
 
 3. Pre-review round N
-   - Skip this step when pre-review is disabled.
-   - Start the pre-reviewer for attempt `K`, starting at 1, passing its provided or latest `session_id` when present. Give it `builder.task_prompt`, `verification_prompt`, the handoff path, and its assigned output file `<artifacts_dir>/round-N/pre-review/attempt-K.yaml`. Include the process and check discipline text from step 2 verbatim.
-   - Wait for the pre-reviewer, then validate its file.
-   - If the file has no `needs_fix` findings, or 2 bounces have been used this round, continue to step 4.
-   - Otherwise bounce to the builder: resume the latest builder session with the pre-review file path and direct instructions to fix every `needs_fix` finding in it and rewrite `<artifacts_dir>/round-N/builder/handoff.md`. Wait for the builder, record its latest `session_id` and status, reread the handoff, and run attempt `K+1`.
+   - Obtain or reuse the one-time perspective plan under the Pre-Review Policy before starting attempt `K`, initially 1.
+   - Launch the general slot and saved perspective slots in parallel, each with its own provided or latest session. Give each the requirements, `verification_prompt`, `done_criteria`, current handoff, assigned scope/check ownership and output path (`attempt-K/general.yaml` or `attempt-K/perspectives/<id>.yaml` under this round's `pre-review/`). State the assigned review role and include the process and check discipline text from step 2 verbatim in every prompt.
+   - Wait for all slots and independently validate every report, applying the pre-review failure and artifact-repair rules. All required reports must be valid before proceeding, even when the bounce budget is exhausted.
+   - The operator combines the reports into `round-N/pre-review/attempt-K.yaml` using the Reviewer Output Contract: combine verification summaries with slot/file provenance, deduplicate equivalent findings, and preserve supported `needs_fix` findings. Keep conflicting evidence in the finding for the builder to resolve. Run the same validator on the combined file; fix operator-created formatting errors locally. Do not launch Sol for integration.
+   - If the combined file has no `needs_fix` findings, or 2 bounces have been used this round, continue to step 4 with this file, including any remaining findings.
+   - Otherwise increment the shared bounce count and resume the latest builder session with the combined file path and direct instructions to fix every `needs_fix` finding in it and rewrite `<artifacts_dir>/round-N/builder/handoff.md`. Wait for the builder, record its latest `session_id` and status, reread the handoff, and run attempt `K+1` using the saved perspectives.
 
 4. Run reviewers for round N
    - In round 1, start all three reviewer slots in parallel; in later rounds, start only active slots. Pass each slot's provided or latest `session_id` when present.
@@ -326,7 +336,7 @@ pre_review_bounces: 0
 # builder.refusals, reviewers.<slot>.relaunched and sessions_by_round are present when the corresponding exception was used.
 
 pre_reviewer:
-  model_used: reviewer-low
+  model_used: pi-deepseek/deepseek-flash
   fallback_used: false
   session_id: sess_pre_review_final
   status: completed
@@ -360,7 +370,7 @@ builder:
   status: completed
 ```
 
-For `status: ask`, include the normal state fields above and add `decision_request` in this shape, using the actual current limit, artifact path, and remaining findings in the question:
+For a loop-limit `status: ask`, include the normal state fields above and add `decision_request` in this shape, using the actual current limit, artifact path, and remaining findings in the question. For a planner, pre-review or design-guard decision, instead include the affected stage/slot, concrete error, relevant artifact path and question in `decision_request`.
 
 ```yaml
 decision_request:
@@ -375,13 +385,13 @@ decision_request:
 
 Apply these output rules:
 
-- Use top-level `status` values: `completed`, `ask`, `stopped`, `failed`. `ask` means the workflow is paused awaiting the user's loop-limit decision.
+- Use top-level `status` values: `completed`, `ask`, `stopped`, `failed`. `ask` means the workflow is paused awaiting the user's decision, including planner or pre-review failure and design-guard refusal.
 - Use agent-level `status` values: `completed`, `skipped`, `failed`.
 - Always include `accepted_findings_count`, `contradiction_rounds`, `unresolved_items_count`, and `loop_rounds`.
 - Always include `active_reviewers_count` and `degraded_reviewer_ids` based on the final reviewer set.
 - Always return all three reviewer entries.
 - Always return the builder entry.
-- Always return the `pre_reviewer` entry with `model_used` and `fallback_used`, and `pre_review_bounces`, the total number of pre-review bounces across all rounds. Set `pre_reviewer.status` to `failed` when pre-review was disabled after a failure.
+- Always return the general `pre_reviewer` entry, `perspective_planner` and `perspective_pre_reviewers` keyed by saved perspective ID, each with model, session, status and repair/retry information. Set pre-review `fallback_used: false` and mark only failed slots `status: failed`. Include `pre_review_bounces`, the shared total across all rounds, and the recorded phase costs under the Agent State Policy.
 - Set `builder.model` to the resolved builder model used for all builder rounds.
 - Use `session_id` consistently in both input and output.
 - For every reviewer slot, include `model_used`, `fallback_used`, and `artifact_repair_used`. Set `artifact_repair_used: true` if any review or reconsideration artifact repair was attempted for that slot, whether or not it succeeded.
